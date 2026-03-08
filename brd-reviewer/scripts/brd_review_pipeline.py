@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-BRD review helper for DOCX workflows.
+BRD review helper for DOCX and PDF workflows.
 
 Commands:
-- init-review: extract readable paragraphs from a BRD DOCX into a review JSON template.
-- materialize: generate a reviewed DOCX with comments and tracked revisions.
+- init-review: extract readable paragraphs from a BRD DOCX or PDF into a review JSON template.
+- materialize: generate a reviewed DOCX. For DOCX input this preserves comments and tracked revisions.
+  For PDF input it creates a standalone review memo DOCX.
 """
 
 from __future__ import annotations
@@ -12,15 +13,30 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
 
 try:
+    from docx import Document
+except ImportError as exc:  # pragma: no cover
+    raise SystemExit(
+        "Missing dependency: python-docx. Install with `python -m pip install --user python-docx lxml pypdf`."
+    ) from exc
+
+try:
     from lxml import etree
 except ImportError as exc:  # pragma: no cover
     raise SystemExit(
-        "Missing dependency: lxml. Install with `python -m pip install --user lxml python-docx`."
+        "Missing dependency: lxml. Install with `python -m pip install --user python-docx lxml pypdf`."
+    ) from exc
+
+try:
+    from pypdf import PdfReader
+except ImportError as exc:  # pragma: no cover
+    raise SystemExit(
+        "Missing dependency: pypdf. Install with `python -m pip install --user python-docx lxml pypdf`."
     ) from exc
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -50,6 +66,15 @@ def parse_xml(data: bytes) -> etree._Element:
 
 def ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def detect_source_format(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == ".docx":
+        return "docx"
+    if suffix == ".pdf":
+        return "pdf"
+    raise ValueError(f"Unsupported input type: {path}. Expected .docx or .pdf")
 
 
 def read_docx_files(docx_path: Path) -> dict[str, bytes]:
@@ -92,7 +117,7 @@ def get_body_paragraphs(document_root: etree._Element) -> list[etree._Element]:
     return document_root.xpath(".//w:body//w:p", namespaces=NS)
 
 
-def build_review_template(input_docx: Path) -> dict[str, Any]:
+def build_docx_review_template(input_docx: Path) -> dict[str, Any]:
     files = read_docx_files(input_docx)
     document_root = parse_xml(files["word/document.xml"])
     paragraphs = get_body_paragraphs(document_root)
@@ -118,6 +143,7 @@ def build_review_template(input_docx: Path) -> dict[str, Any]:
                 "paragraph_index": index,
                 "style_id": style_id,
                 "heading_path": " > ".join(heading_stack),
+                "page_number": None,
                 "source_text": text,
                 "issue_tags": [],
                 "needs_comment": False,
@@ -131,12 +157,99 @@ def build_review_template(input_docx: Path) -> dict[str, Any]:
         raise ValueError("No readable paragraphs were found in the BRD.")
 
     return {
-        "source_docx": str(input_docx),
+        "source_file": str(input_docx),
+        "source_format": "docx",
         "prepared_at_utc": utc_now_iso(),
         "reviewer": "",
         "overall_notes": "",
         "paragraphs": extracted,
     }
+
+
+def normalize_pdf_line(line: str) -> str:
+    line = line.replace("\u00a0", " ")
+    line = re.sub(r"\s+", " ", line)
+    return line.strip()
+
+
+def looks_like_heading(line: str) -> bool:
+    if re.match(r"^\d+(\.\d+)*\s+.+", line):
+        return True
+    if len(line) <= 90 and line == line.upper() and any(ch.isalpha() for ch in line):
+        return True
+    return False
+
+
+def is_noise_line(line: str) -> bool:
+    return (
+        not line
+        or line.startswith("http://")
+        or line.startswith("https://")
+        or re.match(r"^\d+/\d+$", line) is not None
+        or re.match(r"^\d{1,2}/\d{1,2}/\d{2,4},", line) is not None
+        or line.startswith("===")
+    )
+
+
+def build_pdf_review_template(input_pdf: Path) -> dict[str, Any]:
+    reader = PdfReader(str(input_pdf))
+    extracted: list[dict[str, Any]] = []
+    heading_stack: list[str] = []
+    paragraph_index = 0
+
+    for page_number, page in enumerate(reader.pages, start=1):
+        raw_text = page.extract_text() or ""
+        blocks = re.split(r"\n\s*\n", raw_text)
+
+        for block in blocks:
+            lines = [normalize_pdf_line(line) for line in block.splitlines()]
+            lines = [line for line in lines if not is_noise_line(line)]
+            if not lines:
+                continue
+
+            text = " ".join(lines).strip()
+            if not text:
+                continue
+
+            if looks_like_heading(lines[0]) and len(text) <= 160:
+                heading_stack.append(text)
+                if len(heading_stack) > 4:
+                    heading_stack = heading_stack[-4:]
+
+            extracted.append(
+                {
+                    "paragraph_index": paragraph_index,
+                    "style_id": "",
+                    "heading_path": " > ".join(heading_stack),
+                    "page_number": page_number,
+                    "source_text": text,
+                    "issue_tags": [],
+                    "needs_comment": False,
+                    "comment_question": "",
+                    "needs_revision": False,
+                    "proposed_replacement": "",
+                }
+            )
+            paragraph_index += 1
+
+    if not extracted:
+        raise ValueError("No readable paragraphs were found in the PDF BRD.")
+
+    return {
+        "source_file": str(input_pdf),
+        "source_format": "pdf",
+        "prepared_at_utc": utc_now_iso(),
+        "reviewer": "",
+        "overall_notes": "",
+        "paragraphs": extracted,
+    }
+
+
+def build_review_template(input_path: Path) -> dict[str, Any]:
+    source_format = detect_source_format(input_path)
+    if source_format == "docx":
+        return build_docx_review_template(input_path)
+    return build_pdf_review_template(input_path)
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -325,7 +438,7 @@ def serialize_xml(root: etree._Element) -> bytes:
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
-def apply_review(
+def apply_docx_review(
     input_docx: Path,
     review_payload: dict[str, Any],
     output_docx: Path,
@@ -391,6 +504,92 @@ def apply_review(
     return comments_added, revisions_applied
 
 
+def build_pdf_review_doc(review_payload: dict[str, Any], output_docx: Path, author: str) -> tuple[int, int]:
+    doc = Document()
+    source_file = str(review_payload.get("source_file", ""))
+    overall_notes = str(review_payload.get("overall_notes", "")).strip()
+    reviewer = str(review_payload.get("reviewer", "")).strip() or author
+
+    doc.add_heading("BRD Review", level=0)
+
+    source_p = doc.add_paragraph()
+    source_p.add_run("Source file: ").bold = True
+    source_p.add_run(source_file)
+
+    reviewer_p = doc.add_paragraph()
+    reviewer_p.add_run("Reviewer: ").bold = True
+    reviewer_p.add_run(reviewer)
+
+    mode_p = doc.add_paragraph()
+    mode_p.add_run("Review mode: ").bold = True
+    mode_p.add_run(
+        "PDF source. This output is a standalone review memo because native Word comments and tracked changes "
+        "cannot be written back into a PDF."
+    )
+
+    if overall_notes:
+        doc.add_heading("Overall Notes", level=1)
+        doc.add_paragraph(overall_notes)
+
+    doc.add_heading("Findings", level=1)
+    finding_count = 0
+    revision_count = 0
+
+    for item in review_payload.get("paragraphs", []):
+        if not isinstance(item, dict):
+            continue
+
+        needs_comment = bool(item.get("needs_comment"))
+        needs_revision = bool(item.get("needs_revision"))
+        if not needs_comment and not needs_revision:
+            continue
+
+        finding_count += 1
+        if needs_revision:
+            revision_count += 1
+
+        page_number = item.get("page_number")
+        heading_path = str(item.get("heading_path", "")).strip()
+        source_text = str(item.get("source_text", "")).strip()
+        issue_tags = item.get("issue_tags", [])
+        comment_question = str(item.get("comment_question", "")).strip()
+        proposed_replacement = str(item.get("proposed_replacement", "")).strip()
+
+        title_parts = [f"Paragraph {item.get('paragraph_index', '?')}"]
+        if page_number is not None:
+            title_parts.append(f"page {page_number}")
+        if heading_path:
+            title_parts.append(heading_path)
+        doc.add_heading(" | ".join(title_parts), level=2)
+
+        if issue_tags:
+            tags_p = doc.add_paragraph()
+            tags_p.add_run("Issue tags: ").bold = True
+            tags_p.add_run(", ".join(str(tag) for tag in issue_tags))
+
+        if source_text:
+            src_p = doc.add_paragraph()
+            src_p.add_run("Source text: ").bold = True
+            src_p.add_run(source_text)
+
+        if comment_question:
+            comment_p = doc.add_paragraph()
+            comment_p.add_run("Comment: ").bold = True
+            comment_p.add_run(comment_question)
+
+        if proposed_replacement:
+            repl_p = doc.add_paragraph()
+            repl_p.add_run("Suggested replacement: ").bold = True
+            repl_p.add_run(proposed_replacement)
+
+    if finding_count == 0:
+        doc.add_paragraph("No paragraph-level findings were marked in the review JSON.")
+
+    ensure_parent(output_docx)
+    doc.save(output_docx)
+    return finding_count, revision_count
+
+
 def assert_docx_written(path: Path) -> None:
     if path.suffix.lower() != ".docx":
         raise ValueError(f"Output must be a .docx file: {path}")
@@ -404,45 +603,62 @@ def command_init_review(args: argparse.Namespace) -> None:
     payload = build_review_template(args.input)
     write_json(args.output, payload)
     print(f"[OK] Wrote review template: {args.output}")
+    print(f"[OK] Source format: {payload['source_format']}")
     print(f"[OK] Paragraphs detected: {len(payload['paragraphs'])}")
 
 
 def command_materialize(args: argparse.Namespace) -> None:
     payload = load_json(args.review_json)
-    comments_added, revisions_applied = apply_review(
-        input_docx=args.input,
-        review_payload=payload,
-        output_docx=args.output,
-        author=args.author,
-    )
+    source_format = detect_source_format(args.input)
+    if payload.get("source_format") not in {None, source_format}:
+        raise ValueError(
+            f"Review JSON source_format={payload.get('source_format')} does not match input format {source_format}."
+        )
+
+    if source_format == "docx":
+        comments_added, revisions_applied = apply_docx_review(
+            input_docx=args.input,
+            review_payload=payload,
+            output_docx=args.output,
+            author=args.author,
+        )
+        mode_message = "reviewed BRD with comments and tracked changes"
+    else:
+        comments_added, revisions_applied = build_pdf_review_doc(
+            review_payload=payload,
+            output_docx=args.output,
+            author=args.author,
+        )
+        mode_message = "standalone reviewed BRD memo for PDF source"
+
     assert_docx_written(args.output)
-    print(f"[OK] Wrote reviewed BRD: {args.output}")
-    print(f"[OK] Comments added: {comments_added}")
-    print(f"[OK] Tracked revisions applied: {revisions_applied}")
+    print(f"[OK] Wrote {mode_message}: {args.output}")
+    print(f"[OK] Comments/findings added: {comments_added}")
+    print(f"[OK] Revisions/suggested replacements applied: {revisions_applied}")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="BRD DOCX extraction and redline materialization tool.")
+    parser = argparse.ArgumentParser(description="BRD DOCX/PDF extraction and review materialization tool.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init_review = subparsers.add_parser(
         "init-review",
         help="Extract readable BRD paragraphs into a review JSON template.",
     )
-    init_review.add_argument("--input", type=Path, required=True, help="Source BRD .docx")
+    init_review.add_argument("--input", type=Path, required=True, help="Source BRD .docx or .pdf")
     init_review.add_argument("--output", type=Path, required=True, help="Output review .json")
     init_review.set_defaults(handler=command_init_review)
 
     materialize = subparsers.add_parser(
         "materialize",
-        help="Create a reviewed DOCX with comments and tracked changes.",
+        help="Create a reviewed DOCX from a source BRD .docx or .pdf.",
     )
-    materialize.add_argument("--input", type=Path, required=True, help="Source BRD .docx")
+    materialize.add_argument("--input", type=Path, required=True, help="Source BRD .docx or .pdf")
     materialize.add_argument(
         "--review-json",
         type=Path,
         required=True,
-        help="Completed review JSON file.",
+        help="Completed review .json",
     )
     materialize.add_argument("--output", type=Path, required=True, help="Output reviewed .docx")
     materialize.add_argument(

@@ -3,22 +3,24 @@
 Use this file only when populating the intermediate review JSON.
 
 ## Top-level fields
-- `source_docx`: Source BRD path.
+- `source_file`: Source BRD path.
+- `source_format`: Source format, either `docx` or `pdf`.
 - `prepared_at_utc`: Timestamp from the initializer.
 - `reviewer`: Optional reviewer name.
 - `overall_notes`: Optional high-level review notes.
 - `paragraphs`: Ordered list of paragraph review units.
 
 ## `paragraphs[]` fields
-- `paragraph_index`: Zero-based index in `word/document.xml`. Do not change.
-- `style_id`: Word paragraph style identifier. Do not change.
+- `paragraph_index`: Zero-based paragraph index in the extracted review units. Do not change.
+- `style_id`: Word paragraph style identifier for DOCX sources, otherwise blank for PDF sources. Do not change.
 - `heading_path`: Closest heading hierarchy used for context. Do not change.
+- `page_number`: Source page number when available. Do not change.
 - `source_text`: Visible paragraph text. Do not change.
 - `issue_tags`: Array of short reason tags.
 - `needs_comment`: `true` when the paragraph needs a Word comment.
 - `comment_question`: The exact clarification question for the comment balloon.
 - `needs_revision`: `true` when the paragraph should receive tracked replacement text.
-- `proposed_replacement`: Full replacement paragraph text used for the tracked change.
+- `proposed_replacement`: Full replacement paragraph text used for the tracked change in DOCX mode or shown as proposed wording in PDF review mode.
 
 ## Authoring rules
 - If `needs_comment` is `true`, `comment_question` must be non-empty.
